@@ -1,0 +1,12 @@
+[project]
+name = "the-wall"
+version = "0.1.0"
+description = "World Marathon Majors Global Finisher Analysis — Competitiveness Engine for recreational runners"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "duckdb>=1.4.4",
+    "playwright>=1.58.0",
+    "polars>=1.36.1",
+    "pyarrow>=21.0.0",
+]
