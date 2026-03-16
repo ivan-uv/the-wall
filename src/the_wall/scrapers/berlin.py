@@ -1,208 +1,253 @@
 """Berlin Marathon scraper — the Gold Standard.
 
-Berlin's results portal exposes a JSON API backend that can be reached
-via static URLs without authentication. This makes it the easiest and
-most reliable source for high-fidelity data including netTime, clockTime,
-ageClass, and full 5K split data.
+Berlin results are served by mikatiming as server-rendered HTML at:
+    https://berlin.r.mikatiming.com/{year}/?pid=list&event=MAL&...
 
-Modern versions must account for SHA1 hashing of runner names for privacy.
+Two-phase approach:
+  Phase 1 (list pages): Core data — name, country, bib, age group, finish time.
+      ~500 pages at 100 runners/page. Gender determined via search[sex] filter.
+  Phase 2 (detail pages, optional): Full 5K splits for Wall Index.
+      One request per runner (~54,000 for 2024). Enable with fetch_splits=True.
 """
 
 import asyncio
-import json
+import re
 from typing import Optional
+from urllib.parse import parse_qs, urlparse
 
 import polars as pl
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, Page
 
 from .base import MajorScraper, ScrapeConfig, Race, UNIFIED_SCHEMA
 
 
 class BerlinScraper(MajorScraper):
-    """Scraper for Berlin Marathon results via JSON API interception."""
+    """Scraper for Berlin Marathon results via mikatiming HTML portal."""
 
-    # Berlin results are typically served from bmw-berlin-marathon.r.mikatiming.com
-    # or similar timing provider domains. The exact URL pattern varies by year.
-    BASE_URL_TEMPLATE = (
-        "https://berlin.r.mikatiming.com/season/{year}/"
-        "?page={page}&event=MAL&lang=EN&num_results=100"
+    BASE_URL = "https://berlin.r.mikatiming.com/{year}/"
+
+    LIST_PARAMS = (
+        "?pid=list&event=MAL&num_results=100&page={page}&lang=EN"
+        "&search%5Bsex%5D={sex}"
     )
 
-    # Alternative: some years use a different results provider
-    ALT_URL_TEMPLATE = (
-        "https://www.bmw-berlin-marathon.com/en/impressions/results-and-டignore/"
-        "search/?page={page}&event_main_group=marathon"
+    DETAIL_URL = (
+        "https://berlin.r.mikatiming.com/{year}/"
+        "?content=detail&fpid=list&pid=list&idp={idp}"
+        "&lang=EN_CAP&event={event_id}"
     )
 
-    def __init__(self, config: ScrapeConfig):
+    # Split name → unified schema field mapping
+    SPLIT_MAP = {
+        "5 km": "split_5k",
+        "10 km": "split_10k",
+        "15 km": "split_15k",
+        "20 km": "split_20k",
+        "Halb": "half_split",
+        "25 km": "split_25k",
+        "30 km": "split_30k",
+        "35 km": "split_35k",
+        "40 km": "split_40k",
+    }
+
+    def __init__(self, config: ScrapeConfig, fetch_splits: bool = False, max_pages: int = 0):
+        """
+        Args:
+            config: Scrape configuration.
+            fetch_splits: If True, fetch detail pages for full 5K split data.
+                          Much slower (~54K extra requests for 2024).
+            max_pages: Limit pages per gender for testing (0 = no limit).
+        """
         if config.race != Race.BERLIN:
             raise ValueError("BerlinScraper only handles Race.BERLIN")
         super().__init__(config)
-        self._intercepted_responses: list[dict] = []
+        self.fetch_splits = fetch_splits
+        self.max_pages = max_pages
+        self._event_id: Optional[str] = None  # Discovered from first page
 
     async def fetch_api_data(self) -> list[dict]:
-        """Intercept JSON API responses from the Berlin results portal.
-
-        Strategy: Navigate to the results page and intercept XHR/fetch
-        responses that contain runner data in JSON format. Iterate
-        through pages until no more results are returned.
-        """
+        """Scrape all Berlin Marathon results for the configured year."""
         pw, browser, context = await self._new_browser_context()
 
         try:
             page = await context.new_page()
 
-            # Set up response interception to capture JSON data
-            async def handle_response(response):
-                if response.status == 200:
-                    content_type = response.headers.get("content-type", "")
-                    if "json" in content_type or "javascript" in content_type:
-                        try:
-                            body = await response.json()
-                            if self._looks_like_results(body):
-                                self._intercepted_responses.append(body)
-                        except Exception:
-                            pass
+            # Note: search[sex]=D is invalid on mikatiming — returns M duplicates.
+            # Berlin uses M/W only. Diverse runners appear in M or W categories.
+            for gender_code, gender_label in [("M", "M"), ("W", "F")]:
+                print(f"  Scraping {gender_label} runners...")
+                await self._scrape_gender(page, gender_code, gender_label)
+                print(f"    {len([r for r in self.raw_data if r.get('gender') == gender_label])} runners found")
 
-            page.on("response", handle_response)
+            # Phase 2: Detail pages for splits (if enabled)
+            if self.fetch_splits:
+                runners_with_idp = [r for r in self.raw_data if r.get("_idp")]
+                total = len(runners_with_idp)
+                print(f"  Fetching splits for {total} runners...")
 
-            # Navigate to results and paginate
-            page_num = 1
-            consecutive_empty = 0
-
-            while consecutive_empty < 3:
-                url = self.BASE_URL_TEMPLATE.format(
-                    year=self.config.year, page=page_num
-                )
-                try:
-                    await page.goto(url, wait_until="networkidle", timeout=30000)
-                except Exception:
-                    consecutive_empty += 1
-                    page_num += 1
-                    continue
-
-                # Wait for any dynamic content to load
-                await page.wait_for_timeout(self.config.rate_limit_ms)
-
-                # Check if we got new data from interception
-                before_count = len(self.raw_data)
-
-                # Also try direct DOM extraction as fallback
-                dom_results = await self._extract_from_dom(page)
-                if dom_results:
-                    self.raw_data.extend(dom_results)
-
-                if len(self.raw_data) == before_count and not self._intercepted_responses:
-                    consecutive_empty += 1
-                else:
-                    consecutive_empty = 0
-
-                page_num += 1
-
-            # Merge intercepted JSON data
-            for response_data in self._intercepted_responses:
-                parsed = self._parse_api_response(response_data)
-                self.raw_data.extend(parsed)
+                for i, runner in enumerate(runners_with_idp):
+                    if (i + 1) % 500 == 0 or i == 0:
+                        print(f"    Progress: {i + 1}/{total}")
+                    splits = await self._scrape_detail(page, runner["_idp"])
+                    runner.update(splits)
+                    await page.wait_for_timeout(self.config.rate_limit_ms)
 
         finally:
             await browser.close()
             await pw.stop()
 
-        # Deduplicate by bib number
-        seen_bibs = set()
-        unique = []
-        for row in self.raw_data:
-            bib = row.get("bib", "")
-            if bib and bib not in seen_bibs:
-                seen_bibs.add(bib)
-                unique.append(row)
-        self.raw_data = unique
-
         return self.raw_data
 
-    def _looks_like_results(self, data) -> bool:
-        """Heuristic: does this JSON response contain marathon results?"""
-        if isinstance(data, dict):
-            # Common patterns in timing provider APIs
-            keys = set(data.keys())
-            result_keys = {"results", "data", "athletes", "runners", "list"}
-            if keys & result_keys:
-                return True
-            # Check for netTime or similar fields
-            if any(k in keys for k in ("netTime", "net_time", "finishTime")):
-                return True
-        elif isinstance(data, list) and len(data) > 0:
-            if isinstance(data[0], dict):
-                first_keys = set(data[0].keys())
-                if any(k in first_keys for k in ("netTime", "net_time", "bib", "place")):
-                    return True
-        return False
+    async def _scrape_gender(self, page: Page, sex_code: str, gender_label: str):
+        """Scrape all list pages for a single gender category."""
+        total_pages = await self._get_total_pages(page, sex_code)
+        if total_pages == 0:
+            return
 
-    def _parse_api_response(self, data) -> list[dict]:
-        """Extract runner records from a JSON API response."""
-        records = []
+        limit = min(total_pages, self.max_pages) if self.max_pages > 0 else total_pages
+        print(f"    {total_pages} pages total, scraping {limit}")
 
-        # Handle various response formats
-        if isinstance(data, list):
-            items = data
-        elif isinstance(data, dict):
-            # Try common container keys
-            for key in ("results", "data", "athletes", "runners", "list"):
-                if key in data and isinstance(data[key], list):
-                    items = data[key]
-                    break
-            else:
-                return records
-        else:
-            return records
+        for page_num in range(1, limit + 1):
+            if page_num % 50 == 0:
+                print(f"    Page {page_num}/{limit}")
+
+            url = self._list_url(sex_code, page_num)
+            try:
+                await page.goto(url, wait_until="networkidle", timeout=30000)
+            except Exception as e:
+                print(f"    Warning: page {page_num} failed ({e}), skipping")
+                continue
+
+            runners = await self._parse_list_page(page, gender_label)
+            self.raw_data.extend(runners)
+
+            await page.wait_for_timeout(self.config.rate_limit_ms)
+
+    async def _get_total_pages(self, page: Page, sex_code: str) -> int:
+        """Fetch page 1 and extract the total page count from pagination."""
+        url = self._list_url(sex_code, 1)
+        await page.goto(url, wait_until="networkidle", timeout=30000)
+
+        # Pagination links: "1 2 3 ... 356 >"
+        # The second-to-last link (before ">") is the max page number
+        page_links = await page.query_selector_all(".pages a")
+        max_page = 1
+        for link in page_links:
+            text = (await link.inner_text()).strip()
+            if text.isdigit():
+                max_page = max(max_page, int(text))
+
+        return max_page
+
+    async def _parse_list_page(self, page: Page, gender: str) -> list[dict]:
+        """Extract runner data from all li.list-group-item elements on the page."""
+        items = await page.query_selector_all("li.list-group-item")
+        runners = []
 
         for item in items:
-            if not isinstance(item, dict):
+            # Skip header/info items — data items have an h4 with a link
+            name_el = await item.query_selector("h4.type-fullname a, h4 a")
+            if not name_el:
                 continue
-            record = {
-                "bib": str(item.get("bib", item.get("startnumber", ""))),
-                "name": item.get("name", item.get("athlete", "")),
-                "gender": self._normalize_gender(item.get("sex", item.get("gender", ""))),
-                "age_group": item.get("ageClass", item.get("age_group", "")),
-                "country": item.get("nationality", item.get("country", "")),
-                "finish_time": item.get("netTime", item.get("net_time", item.get("finish", ""))),
-                "clock_time": item.get("clockTime", item.get("clock_time", item.get("gun_time", ""))),
-                "half_split": item.get("half", item.get("split_half", item.get("21km", ""))),
-                "split_5k": item.get("5km", item.get("split_5k", "")),
-                "split_10k": item.get("10km", item.get("split_10k", "")),
-                "split_15k": item.get("15km", item.get("split_15k", "")),
-                "split_20k": item.get("20km", item.get("split_20k", "")),
-                "split_25k": item.get("25km", item.get("split_25k", "")),
-                "split_30k": item.get("30km", item.get("split_30k", "")),
-                "split_35k": item.get("35km", item.get("split_35k", "")),
-                "split_40k": item.get("40km", item.get("split_40k", "")),
-                "overall_place": item.get("place", item.get("overall_place", None)),
-                "gender_place": item.get("placeSex", item.get("gender_place", None)),
-                "age_group_place": item.get("placeAgeClass", item.get("age_group_place", None)),
-            }
-            records.append(record)
 
-        return records
+            # Name and country: "Surname, Firstname (ETH)"
+            full_name = (await name_el.inner_text()).strip()
+            name, country = self._parse_name_country(full_name)
 
-    async def _extract_from_dom(self, page) -> list[dict]:
-        """Fallback: extract results directly from the DOM if API interception fails."""
-        records = []
+            # Detail page link → extract idp and event_id
+            href = await name_el.get_attribute("href") or ""
+            idp = self._extract_param(href, "idp")
+            if not self._event_id:
+                self._event_id = self._extract_param(href, "event")
+
+            # Place (overall)
+            place_el = await item.query_selector(".type-place.place-primary")
+            place = await self._el_text(place_el)
+
+            # Place (age class)
+            ac_place_el = await item.query_selector(".type-place.place-secondary")
+            ac_place = await self._el_text(ac_place_el)
+
+            # Fields in the right section: bib, age_group, club, gun_time, finish_time
+            fields = await item.query_selector_all(".pull-left .type-field, .pull-left .type-age_class")
+            bib = await self._el_text(fields[0]) if len(fields) > 0 else ""
+            age_group = await self._el_text(fields[1]) if len(fields) > 1 else ""
+
+            time_fields = await item.query_selector_all(".pull-right .type-time")
+            gun_time = await self._el_text(time_fields[0]) if len(time_fields) > 0 else ""
+            finish_time = await self._el_text(time_fields[1]) if len(time_fields) > 1 else ""
+
+            runners.append({
+                "bib": bib,
+                "name": name,
+                "gender": gender,
+                "age_group": age_group,
+                "country": country,
+                "finish_time": finish_time,
+                "clock_time": gun_time,
+                "overall_place": self._safe_int(place),
+                "age_group_place": self._safe_int(ac_place),
+                "_idp": idp,  # Internal: used for detail page fetching
+            })
+
+        return runners
+
+    async def _scrape_detail(self, page: Page, idp: str) -> dict:
+        """Fetch a runner's detail page and extract split times.
+
+        Returns a dict with split fields (split_5k, split_10k, etc.).
+        """
+        if not self._event_id:
+            return {}
+
+        url = self.DETAIL_URL.format(
+            year=self.config.year, idp=idp, event_id=self._event_id
+        )
+
         try:
-            rows = await page.query_selector_all("tr.list-group-item, tr.result-row, li.list-group-item")
-            for row in rows:
-                text = await row.inner_text()
-                # This is a basic fallback — real implementation would
-                # parse the specific DOM structure of Berlin's results page
-                cells = [c.strip() for c in text.split("\n") if c.strip()]
-                if len(cells) >= 4:
-                    records.append({
-                        "bib": cells[0] if cells[0].isdigit() else "",
-                        "name": cells[1] if len(cells) > 1 else "",
-                        "finish_time": cells[-1] if ":" in cells[-1] else "",
-                    })
+            await page.goto(url, wait_until="networkidle", timeout=20000)
         except Exception:
-            pass
-        return records
+            return {}
+
+        splits = {}
+
+        # Table 5 (index 5) contains the full splits
+        # Structure: Split | Time Of Day | Time | Diff | min/km | km/h
+        tables = await page.query_selector_all("table")
+        if len(tables) < 6:
+            return splits
+
+        split_table = tables[5]
+        rows = await split_table.query_selector_all("tr")
+
+        for row in rows[1:]:  # Skip header row
+            # Split name is in a <th>, data values are in <td>s
+            th = await row.query_selector("th")
+            cells = await row.query_selector_all("td")
+            if not th or len(cells) < 2:
+                continue
+            split_name = (await th.inner_text()).strip()
+            elapsed_time = (await cells[1].inner_text()).strip()  # "Time" column (2nd td)
+
+            field = self.SPLIT_MAP.get(split_name)
+            if field:
+                splits[field] = elapsed_time
+
+        # Also extract gender place from Table 2
+        # Table 2 uses <th> for labels, <td> for values
+        if len(tables) >= 3:
+            result_table = tables[2]
+            result_rows = await result_table.query_selector_all("tr")
+            for rrow in result_rows:
+                th = await rrow.query_selector("th")
+                td = await rrow.query_selector("td")
+                if th and td:
+                    label = (await th.inner_text()).strip()
+                    value = (await td.inner_text()).strip()
+                    if label == "Place (g)":
+                        splits["gender_place"] = self._safe_int(value)
+
+        return splits
 
     def clean_schema(self, raw: list[dict]) -> pl.DataFrame:
         """Transform raw Berlin data into the unified schema."""
@@ -227,27 +272,55 @@ class BerlinScraper(MajorScraper):
                 "split_30k_sec": self.time_str_to_seconds(r.get("split_30k", "")),
                 "split_35k_sec": self.time_str_to_seconds(r.get("split_35k", "")),
                 "split_40k_sec": self.time_str_to_seconds(r.get("split_40k", "")),
-                "overall_place": self._safe_int(r.get("overall_place")),
-                "gender_place": self._safe_int(r.get("gender_place")),
-                "age_group_place": self._safe_int(r.get("age_group_place")),
+                "overall_place": r.get("overall_place"),
+                "gender_place": r.get("gender_place"),
+                "age_group_place": r.get("age_group_place"),
             })
 
+        if not rows:
+            return pl.DataFrame(schema=UNIFIED_SCHEMA)
         return pl.DataFrame(rows, schema=UNIFIED_SCHEMA)
 
+    # --- Helpers ---
+
+    def _list_url(self, sex_code: str, page_num: int) -> str:
+        base = self.BASE_URL.format(year=self.config.year)
+        params = self.LIST_PARAMS.format(page=page_num, sex=sex_code)
+        return base + params
+
     @staticmethod
-    def _normalize_gender(raw: str) -> str:
-        raw = raw.strip().upper()
-        if raw in ("M", "MALE", "MEN", "H"):
-            return "M"
-        if raw in ("F", "W", "FEMALE", "WOMEN"):
-            return "F"
-        return raw
+    def _parse_name_country(text: str) -> tuple[str, str]:
+        """Parse 'Surname, Firstname (ETH)' → ('Surname, Firstname', 'ETH')."""
+        match = re.search(r"\(([A-Z]{2,3})\)\s*$", text)
+        if match:
+            country = match.group(1)
+            name = text[: match.start()].strip()
+            return name, country
+        return text.strip(), ""
+
+    @staticmethod
+    def _extract_param(href: str, param: str) -> str:
+        """Extract a query parameter from a relative URL."""
+        if "?" in href:
+            qs = href.split("?", 1)[1]
+            parsed = parse_qs(qs)
+            values = parsed.get(param, [])
+            return values[0] if values else ""
+        return ""
+
+    @staticmethod
+    async def _el_text(el) -> str:
+        """Safely get inner text of an element."""
+        if el is None:
+            return ""
+        text = await el.inner_text()
+        return text.strip()
 
     @staticmethod
     def _safe_int(val) -> Optional[int]:
         if val is None:
             return None
         try:
-            return int(val)
+            return int(str(val).strip())
         except (ValueError, TypeError):
             return None

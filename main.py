@@ -101,7 +101,11 @@ def cmd_scrape(args):
     # Import the appropriate scraper
     if race == Race.BERLIN:
         from src.the_wall.scrapers.berlin import BerlinScraper
-        scraper = BerlinScraper(config)
+        scraper = BerlinScraper(
+            config,
+            fetch_splits=args.splits,
+            max_pages=args.max_pages,
+        )
     else:
         print(f"Scraper for {race.value} not yet implemented.")
         sys.exit(1)
@@ -128,6 +132,8 @@ def main():
     scrape_parser = subparsers.add_parser("scrape", help="Scrape race results")
     scrape_parser.add_argument("race", help="Race name (berlin, boston, chicago, london, nyc, tokyo, sydney)")
     scrape_parser.add_argument("year", type=int, help="Race year")
+    scrape_parser.add_argument("--splits", action="store_true", help="Fetch detail pages for full 5K split data (slow)")
+    scrape_parser.add_argument("--max-pages", type=int, default=0, help="Limit pages per gender for testing (0 = all)")
 
     args = parser.parse_args()
 
